@@ -50,3 +50,16 @@ export async function hasActivePlan(memberId: string) {
   const n = await prisma.membershipPlan.count({ where: { memberId, startDate: { lte: now }, OR: [{ endDate: null }, { endDate: { gte: now } }] } });
   return n > 0;
 }
+
+/**
+ * Who sees the other side's name, mobile number and email once our team has approved a pair:
+ *   - a bride (female member) always does, whether she is on the free plan or a paid one;
+ *   - a groom (male member) only does while he has a paid package running. A free groom sees nothing and is
+ *     offered an upgrade instead.
+ */
+export async function canSeeContact(memberId: string) {
+  const m = await prisma.member.findUnique({ where: { id: memberId }, select: { gender: true } });
+  if (!m) return false;
+  if (m.gender === "FEMALE") return true;
+  return hasActivePlan(memberId);
+}
