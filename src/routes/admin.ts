@@ -242,6 +242,34 @@ adminRouter.get("/members/:id/likes", wrap(async (req, res) => {
   res.json(pg.envelope(total, await Promise.all(rows.map(async (r) => ({ id: r.id, createdAt: r.createdAt, profile: await sign(r.liker) })))));
 }));
 
+/**
+ * The members this one has a mutual like with (each liked the other), a page at a time, newest match first, with whether
+ * our team has approved contact sharing for the pair. ?page=1&pageSize=10
+ */
+adminRouter.get("/members/:id/mutual", wrap(async (req, res) => {
+  const id = pid(req.params.id);
+  const pg = paging(req, 10, { allowedSorts: ["createdAt"] });
+  const where = { likerId: id, liked: { likesGiven: { some: { likedId: id } } } };
+  const [total, rows] = await Promise.all([
+    prisma.like.count({ where }),
+    prisma.like.findMany({
+      where, orderBy: { createdAt: pg.order }, skip: pg.skip, take: pg.take,
+      select: { id: true, createdAt: true, liked: { select: { id: true, profileCode: true, fullName: true, gender: true, city: true, status: true, photoUrl: true } } },
+    }),
+  ]);
+  const ids = [id, ...rows.map((r) => r.liked.id)];
+  const [shared, plans] = await Promise.all([sharedPairs(ids), planMap(ids)]);
+  const items = await Promise.all(rows.map(async (r) => {
+    const k = pair(id, r.liked.id);
+    return {
+      id: r.id, createdAt: r.createdAt,
+      contactShared: shared.has(`${k.memberAId}:${k.memberBId}`),
+      profile: { ...r.liked, photoUrl: await resolveUrl(r.liked.photoUrl), plan: plans.get(r.liked.id) ?? null },
+    };
+  }));
+  res.json({ ...pg.envelope(total, items), memberPlan: plans.get(id) ?? null });
+}));
+
 // Manual entry by admin (walk-in / phone enquiry): same fields and file rules as the public form, lands as PENDING.
 const ADMIN_ALLOWED = new Set(["image/jpeg", "image/png", "image/webp", "application/pdf"]);
 const adminUpload = multer({
