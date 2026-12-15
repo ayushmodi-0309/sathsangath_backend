@@ -40,6 +40,14 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
     return res.status(413).json({ error: msg, fields: err.code === "LIMIT_FILE_SIZE" ? { photos: msg } : {} });
   }
   if (err instanceof HttpError) return res.status(err.status).json({ error: err.message, details: err.details, code: err.code });
+  // A value that has to be unique (mobile number, email) is already taken: a clear conflict, not a server fault.
+  if ((err as { code?: string })?.code === "P2002") {
+    const target = (err as { meta?: { target?: string[] | string } }).meta?.target;
+    const cols = Array.isArray(target) ? target : typeof target === "string" ? [target] : [];
+    const col = cols.find((c) => /phone/i.test(c)) ? "phone" : cols.find((c) => /email/i.test(c)) ? "email" : null;
+    const msg = col === "phone" ? "This mobile number is already registered." : col === "email" ? "This email is already registered." : "That value is already in use.";
+    return res.status(409).json({ error: msg, details: col ? { fields: { [col]: msg } } : undefined });
+  }
   console.error(err);
   res.status(500).json({ error: "Something went wrong. Please try again." });
 }
