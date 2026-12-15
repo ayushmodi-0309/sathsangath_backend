@@ -327,6 +327,18 @@ const intEdit = (min: number, max: number) => z.preprocess(
  * 10-digit number while every other country is stored as +<dial><national>. Writing the field
  * straight through dropped the "+" and corrupted every non-Indian number.
  */
+/**
+ * The mobile number is unique per member. Say who already has it, instead of letting the database refuse the save with a
+ * bare "something went wrong". The office can then fix the right profile (often the same person entered twice).
+ */
+async function assertPhoneFree(phone: unknown, selfId: string) {
+  if (typeof phone !== "string" || !phone.trim()) return;
+  const other = await prisma.member.findFirst({ where: { phone, id: { not: selfId } }, select: { profileCode: true, fullName: true } });
+  if (other) {
+    throw new HttpError(409, `This mobile number already belongs to ${other.profileCode} (${other.fullName}). Change that profile first, or use a different number.`, { fields: { phone: `Already used by ${other.profileCode}` } });
+  }
+}
+
 function normalisedPhone(raw: string, country: CountryCode, field: "phone" | "familyPhone"): string {
   const r = checkPhone(raw, country);
   if (!r.ok) throw new HttpError(422, r.error, { fields: { [field]: r.error } });
@@ -505,6 +517,7 @@ adminRouter.patch("/members/:id", wrap(async (req, res) => {
     if (!r.ok) throw new HttpError(422, r.error, { fields: { [field]: r.error } });
     d[field] = r.value;
   }
+  await assertPhoneFree(d.phone, id);
   const place = await locationPatch(id, { state: d.state, district: d.district, city: d.city });
   const m = await prisma.member.update({
     where: { id },
@@ -584,6 +597,7 @@ adminRouter.put("/members/:id", adminUpload.fields([{ name: "photo", maxCount: 3
   if (typeof d.familyPhone === "string" && d.familyPhone.trim()) {
     d.familyPhone = normalisedPhone(d.familyPhone, isCountry(familyPhoneCountry) ? familyPhoneCountry : isCountry(phoneCountry) ? phoneCountry : home, "familyPhone");
   }
+  await assertPhoneFree(d.phone, id);
   const f = req.files as Record<string, Express.Multer.File[]> | undefined;
   const newPhotos = f?.photo ?? [];
   const big = newPhotos.find((p) => p.size > MAX_PHOTO_BYTES || !p.mimetype.startsWith("image/"));
