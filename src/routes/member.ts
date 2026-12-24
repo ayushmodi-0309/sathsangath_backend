@@ -18,7 +18,7 @@ import { checkSiblingCounts, childrenField, childrenPatch, CHILDREN_STATUSES, di
 import { INCOME_CURRENCIES, incomeFieldsPatch } from "../lib/choices";
 import { removeObject, saveUpload } from "../lib/storage";
 import { syncMainPhoto } from "../lib/photos";
-import { areMutual, isContactShared, pair, sharedWith } from "../lib/contact-share";
+import { areMutual, canSeeContact, isContactShared, pair, sharedWith } from "../lib/contact-share";
 
 export const memberRouter = Router();
 memberRouter.use(requireMember);
@@ -48,11 +48,13 @@ const loadMe = (id: string) => prisma.member.findUniqueOrThrow({ where: { id }, 
  * sharing — and all three together. A list used to hand over the name while withholding the
  * number, so the same pair read as two different tiers depending on which screen you were on.
  */
-const mutualView = async (m: MutualMember, shared: Set<string>) => {
-  const approved = shared.has(m.id);
+const mutualView = async (m: MutualMember, shared: Set<string>, viewerPaid: boolean) => {
+  // The pair is approved by our team; the details are shown only to a member with a running package.
+  const approved = shared.has(m.id) && viewerPaid;
   return {
     ...(await toMutualProfile(m)),
     contactApproved: approved,
+    contactLocked: shared.has(m.id) && !viewerPaid,
     contact: approved ? contactOf(m) : null,
     ...(approved ? { fullName: m.fullName } : {}),
   };
@@ -536,10 +538,14 @@ memberRouter.get("/profiles/:id", approvedUnlessSelf, wrap(async (req, res) => {
   const serialized = revealFull ? await toMutualProfile(p) : await toPublicProfileDetail(p);
   // Mobile number and email after our team approves this pair (admin: Likes & requests,
   // Mutual likes), or straight away on a profile our team suggested to this member.
-  const contactApproved = !isSelf && (isSuggested || (isMutual && (await isContactShared(viewerId, p.id))));
+  const pairApproved = !isSelf && isMutual && (await isContactShared(viewerId, p.id));
+  // After approval a bride always sees the other side's details; a groom only with a running paid package (see canSeeContact).
+  const viewerPaid = pairApproved ? await canSeeContact(viewerId) : false;
+  const contactApproved = !isSelf && (isSuggested || (pairApproved && viewerPaid));
+  const contactLocked = pairApproved && !viewerPaid && !isSuggested;
   res.json({
     ...serialized,
-    ...(!isSelf && (isMutual || isSuggested) ? { contactApproved, contact: contactApproved ? contactOf(p) : null, ...(contactApproved ? { fullName: p.fullName } : {}) } : {}),
+    ...(!isSelf && (isMutual || isSuggested) ? { contactApproved, contactLocked, contact: contactApproved ? contactOf(p) : null, ...(contactApproved ? { fullName: p.fullName } : {}) } : {}),
     liked: isSelf ? false : !!like,
     notInterested: !!notInterested,
     mutual: isMutual,
@@ -676,7 +682,7 @@ memberRouter.get("/not-interested", requireApproved, wrap(async (req, res) => {
 }));
 
 memberRouter.get("/likes/received", requireApproved, wrap(async (req, res) => {
-  const shared = await sharedWith(me(req));
+  const [shared, viewerPaid] = await Promise.all([sharedWith(me(req)), canSeeContact(me(req))]);
   const [likes, mutual, suggested] = await Promise.all([
     prisma.like.findMany({ where: { likedId: me(req), liker: { status: "APPROVED", notInterestedBy: { none: { memberId: me(req) } } } }, select: { likerId: true, createdAt: true, liker: { select: mutualSelect } }, orderBy: { createdAt: "desc" } }),
     mutualIds(me(req)),
@@ -686,13 +692,13 @@ memberRouter.get("/likes/received", requireApproved, wrap(async (req, res) => {
     const isMutual = mutual.has(l.likerId); const isSuggested = suggested.has(l.likerId);
     // A profile our team suggested reads the same wherever it is listed, so the
     // suggested shape wins over the mutual one: it is a superset of it.
-    const view = isSuggested ? await suggestedView(l.liker) : isMutual ? await mutualView(l.liker, shared) : await toPublicProfile(l.liker);
+    const view = isSuggested ? await suggestedView(l.liker) : isMutual ? await mutualView(l.liker, shared, viewerPaid) : await toPublicProfile(l.liker);
     return { ...view, liked: isMutual, mutual: isMutual, suggested: isSuggested, likedAt: l.createdAt };
   })));
 }));
 
 memberRouter.get("/likes", requireApproved, wrap(async (req, res) => {
-  const shared = await sharedWith(me(req));
+  const [shared, viewerPaid] = await Promise.all([sharedWith(me(req)), canSeeContact(me(req))]);
   const [likes, mutual, intros, suggested] = await Promise.all([
     prisma.like.findMany({ where: { likerId: me(req), liked: { status: "APPROVED" } }, select: { likedId: true, createdAt: true, liked: { select: mutualSelect } }, orderBy: { createdAt: "desc" } }),
     mutualIds(me(req)),
@@ -702,7 +708,7 @@ memberRouter.get("/likes", requireApproved, wrap(async (req, res) => {
   const byTarget = new Map(intros.map((i) => [i.targetId, i]));
   res.json(await Promise.all(likes.map(async (l) => {
     const i = byTarget.get(l.likedId); const isMutual = mutual.has(l.likedId); const isSuggested = suggested.has(l.likedId);
-    const view = isSuggested ? await suggestedView(l.liked) : isMutual ? await mutualView(l.liked, shared) : await toPublicProfile(l.liked);
+    const view = isSuggested ? await suggestedView(l.liked) : isMutual ? await mutualView(l.liked, shared, viewerPaid) : await toPublicProfile(l.liked);
     return { ...view, liked: true, mutual: isMutual, suggested: isSuggested, likedAt: l.createdAt, introduction: introView(i, isMutual) };
   })));
 }));

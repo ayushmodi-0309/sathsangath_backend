@@ -12,7 +12,7 @@ import { learnTagValuesFor } from "../lib/tags";
 import { coerceCommunity, coercePrefCommunities } from "../lib/community";
 import { resolveLegacyCity, resolveLocation } from "../lib/locations";
 import { audit, tempPassword } from "../lib/util";
-import { areMutual, ensureContactShareTable, isMissingTable, pair } from "../lib/contact-share";
+import { canSeeContact, areMutual, ensureContactShareTable, isMissingTable, pair } from "../lib/contact-share";
 import { sendApproved, sendCorrection, sendCredentials, sendRejection, sendSuggestion } from "../lib/notify";
 import { config } from "../lib/config";
 import multer from "multer";
@@ -182,9 +182,10 @@ adminRouter.get("/members/:id", wrap(async (req, res) => {
   const m = await prisma.member.findUnique({ where: { id: pid(req.params.id) }, include: includeTags });
   if (!m) throw new HttpError(404, "Member not found.");
   const profileSnap = { id: true, profileCode: true, fullName: true, city: true, status: true, photoUrl: true } as const;
-  const [likesGiven, likesReceivedList, intros, introsReceived, overrides, suggestions, notInterestedRows] = await Promise.all([
-    prisma.like.findMany({ where: { likerId: m.id }, orderBy: { createdAt: "desc" }, include: { liked: { select: profileSnap } } }),
-    prisma.like.findMany({ where: { likedId: m.id }, orderBy: { createdAt: "desc" }, include: { liker: { select: profileSnap } } }),
+  // Likes are paged on their own (GET /members/:id/likes), so only the counts travel with the profile.
+  const [likesGivenCount, likesReceivedCount, intros, introsReceived, overrides, suggestions, notInterestedRows] = await Promise.all([
+    prisma.like.count({ where: { likerId: m.id } }),
+    prisma.like.count({ where: { likedId: m.id } }),
     prisma.introRequest.findMany({ where: { requesterId: m.id }, orderBy: { createdAt: "desc" }, include: { target: { select: profileSnap } } }),
     prisma.introRequest.findMany({ where: { targetId: m.id }, orderBy: { createdAt: "desc" }, include: { requester: { select: profileSnap } } }),
     prisma.visibilityOverride.findMany({ where: { viewerId: m.id }, include: { profile: { select: { id: true, profileCode: true, fullName: true } } } }),
@@ -211,15 +212,62 @@ adminRouter.get("/members/:id", wrap(async (req, res) => {
     if (!u) { u = resolveUrl(p.photoUrl); signed.set(p.photoUrl, u); }
     return { ...p, photoUrl: await u };
   };
-  const [gaveTo, gotFrom, introsOut, introsIn, sugOut, notInterestedGiven] = await Promise.all([
-    Promise.all(likesGiven.map(async (l) => ({ ...l, liked: await snap(l.liked) }))),
-    Promise.all(likesReceivedList.map(async (l) => ({ ...l, liker: await snap(l.liker) }))),
+  const [introsOut, introsIn, sugOut, notInterestedGiven] = await Promise.all([
     Promise.all(intros.map(async (i) => ({ ...i, target: await snap(i.target) }))),
     Promise.all(introsReceived.map(async (i) => ({ ...i, requester: await snap(i.requester) }))),
     Promise.all(suggestionsWithFlags.map(async (s) => ({ ...s, profile: (await snap(s.profile))! }))),
     Promise.all(notInterestedRows.map(async (n) => ({ ...n, profile: await snap(n.profile) }))),
   ]);
-  res.json({ ...(await toAdminMember(m)), likesGiven: gaveTo, likesReceivedList: gotFrom, likesReceived: gotFrom.length, intros: introsOut, introsReceived: introsIn, overrides, suggestions: sugOut, notInterestedGiven });
+  res.json({ ...(await toAdminMember(m)), likesGivenCount, likesReceived: likesReceivedCount, intros: introsOut, introsReceived: introsIn, overrides, suggestions: sugOut, notInterestedGiven });
+}));
+
+/** One member's likes, a page at a time: ?direction=given|received&page=1&pageSize=10. */
+adminRouter.get("/members/:id/likes", wrap(async (req, res) => {
+  const id = pid(req.params.id);
+  const given = req.query.direction !== "received";
+  const pg = paging(req, 10, { allowedSorts: ["createdAt"] });
+  const snapSel = { id: true, profileCode: true, fullName: true, city: true, status: true, photoUrl: true } as const;
+  const sign = async <T extends { photoUrl: string | null }>(p: T | null) => (p ? { ...p, photoUrl: await resolveUrl(p.photoUrl) } : null);
+  if (given) {
+    const [total, rows] = await Promise.all([
+      prisma.like.count({ where: { likerId: id } }),
+      prisma.like.findMany({ where: { likerId: id }, orderBy: { createdAt: pg.order }, skip: pg.skip, take: pg.take, select: { id: true, createdAt: true, liked: { select: snapSel } } }),
+    ]);
+    return res.json(pg.envelope(total, await Promise.all(rows.map(async (r) => ({ id: r.id, createdAt: r.createdAt, profile: await sign(r.liked) })))));
+  }
+  const [total, rows] = await Promise.all([
+    prisma.like.count({ where: { likedId: id } }),
+    prisma.like.findMany({ where: { likedId: id }, orderBy: { createdAt: pg.order }, skip: pg.skip, take: pg.take, select: { id: true, createdAt: true, liker: { select: snapSel } } }),
+  ]);
+  res.json(pg.envelope(total, await Promise.all(rows.map(async (r) => ({ id: r.id, createdAt: r.createdAt, profile: await sign(r.liker) })))));
+}));
+
+/**
+ * The members this one has a mutual like with (each liked the other), a page at a time, newest match first, with whether
+ * our team has approved contact sharing for the pair. ?page=1&pageSize=10
+ */
+adminRouter.get("/members/:id/mutual", wrap(async (req, res) => {
+  const id = pid(req.params.id);
+  const pg = paging(req, 10, { allowedSorts: ["createdAt"] });
+  const where = { likerId: id, liked: { likesGiven: { some: { likedId: id } } } };
+  const [total, rows] = await Promise.all([
+    prisma.like.count({ where }),
+    prisma.like.findMany({
+      where, orderBy: { createdAt: pg.order }, skip: pg.skip, take: pg.take,
+      select: { id: true, createdAt: true, liked: { select: { id: true, profileCode: true, fullName: true, gender: true, city: true, status: true, photoUrl: true } } },
+    }),
+  ]);
+  const ids = [id, ...rows.map((r) => r.liked.id)];
+  const [shared, plans] = await Promise.all([sharedPairs(ids), planMap(ids)]);
+  const items = await Promise.all(rows.map(async (r) => {
+    const k = pair(id, r.liked.id);
+    return {
+      id: r.id, createdAt: r.createdAt,
+      contactShared: shared.has(`${k.memberAId}:${k.memberBId}`),
+      profile: { ...r.liked, photoUrl: await resolveUrl(r.liked.photoUrl), plan: plans.get(r.liked.id) ?? null },
+    };
+  }));
+  res.json({ ...pg.envelope(total, items), memberPlan: plans.get(id) ?? null });
 }));
 
 // Manual entry by admin (walk-in / phone enquiry): same fields and file rules as the public form, lands as PENDING.
@@ -252,7 +300,7 @@ adminRouter.post("/members", adminUpload.fields([{ name: "photo", maxCount: 3 },
     for (const p of photos) photoUrls.push(await saveUpload("photos", p));
     if (f?.biodata?.[0]) biodataFileUrl = await saveUpload("docs", f.biodata[0]);
     if (f?.idproof?.[0]) idProofUrl = await saveUpload("docs", f.idproof[0]);
-    const m = await createSubmission(input, "ADMIN", { photoUrls, biodataFileUrl, idProofUrl }, undefined, dobIsApproximate);
+    const m = await createSubmission(input, "ADMIN", { photoUrls, biodataFileUrl, idProofUrl }, undefined, dobIsApproximate, { requireDistrict: true });
     await audit(adminId(req), "CREATE", "Member", m.id);
     res.status(201).json({ id: m.id, profileCode: m.profileCode });
   } catch (e) {
@@ -279,6 +327,18 @@ const intEdit = (min: number, max: number) => z.preprocess(
  * 10-digit number while every other country is stored as +<dial><national>. Writing the field
  * straight through dropped the "+" and corrupted every non-Indian number.
  */
+/**
+ * The mobile number is unique per member. Say who already has it, instead of letting the database refuse the save with a
+ * bare "something went wrong". The office can then fix the right profile (often the same person entered twice).
+ */
+async function assertPhoneFree(phone: unknown, selfId: string) {
+  if (typeof phone !== "string" || !phone.trim()) return;
+  const other = await prisma.member.findFirst({ where: { phone, id: { not: selfId } }, select: { profileCode: true, fullName: true } });
+  if (other) {
+    throw new HttpError(409, `This mobile number already belongs to ${other.profileCode} (${other.fullName}). Change that profile first, or use a different number.`, { fields: { phone: `Already used by ${other.profileCode}` } });
+  }
+}
+
 function normalisedPhone(raw: string, country: CountryCode, field: "phone" | "familyPhone"): string {
   const r = checkPhone(raw, country);
   if (!r.ok) throw new HttpError(422, r.error, { fields: { [field]: r.error } });
@@ -393,6 +453,7 @@ const visaExpiryValue = (_v: string | null | undefined): Date | null | undefined
 async function locationPatch(
   id: string,
   sent: { country?: string; state?: string | null; district?: string | null; city?: string | null },
+  opts: { requireDistrict?: boolean } = {},
 ) {
   const touched = sent.country !== undefined || sent.state !== undefined || sent.district !== undefined || sent.city !== undefined;
   if (!touched) return {};
@@ -418,6 +479,12 @@ async function locationPatch(
   }
   const place = resolveLocation(input);
   if (!place.ok) throw new HttpError(422, place.message, { fields: { [place.field]: place.message } });
+  // Saving the whole profile (the edit form) in India needs a state and a district, so a profile imported or
+  // entered without them is completed the next time the office edits it. The city/town stays optional.
+  if (opts.requireDistrict && nextCountry === "IN") {
+    if (!place.value.state) throw new HttpError(422, "Choose the state they live in.", { fields: { state: "Choose a state" } });
+    if (!place.value.district) throw new HttpError(422, "Choose the district they live in.", { fields: { district: "Choose a district" } });
+  }
   return { state: place.value.state, district: place.value.district, city: place.value.city };
 }
 
@@ -450,6 +517,7 @@ adminRouter.patch("/members/:id", wrap(async (req, res) => {
     if (!r.ok) throw new HttpError(422, r.error, { fields: { [field]: r.error } });
     d[field] = r.value;
   }
+  await assertPhoneFree(d.phone, id);
   const place = await locationPatch(id, { state: d.state, district: d.district, city: d.city });
   const m = await prisma.member.update({
     where: { id },
@@ -529,6 +597,7 @@ adminRouter.put("/members/:id", adminUpload.fields([{ name: "photo", maxCount: 3
   if (typeof d.familyPhone === "string" && d.familyPhone.trim()) {
     d.familyPhone = normalisedPhone(d.familyPhone, isCountry(familyPhoneCountry) ? familyPhoneCountry : isCountry(phoneCountry) ? phoneCountry : home, "familyPhone");
   }
+  await assertPhoneFree(d.phone, id);
   const f = req.files as Record<string, Express.Multer.File[]> | undefined;
   const newPhotos = f?.photo ?? [];
   const big = newPhotos.find((p) => p.size > MAX_PHOTO_BYTES || !p.mimetype.startsWith("image/"));
@@ -547,7 +616,7 @@ adminRouter.put("/members/:id", adminUpload.fields([{ name: "photo", maxCount: 3
       where: { id },
       data: {
         ...d,
-        ...(await locationPatch(id, { country, state: d.state, district: d.district, city: d.city })),
+        ...(await locationPatch(id, { country, state: d.state, district: d.district, city: d.city }, { requireDistrict: true })),
         ...incomePatch.patch,
         ...childrenPatch(children, d.maritalStatus),
         ...disabilityData(disability, disabilityNature, residence.disability),
@@ -872,9 +941,21 @@ adminRouter.post("/tags/categories", wrap(async (req, res) => {
 adminRouter.delete("/tags/categories/:id", wrap(async (req, res) => { await prisma.tagCategory.delete({ where: { id: pid(req.params.id) } }); res.json({ ok: true }); }));
 adminRouter.post("/tags/values", wrap(async (req, res) => {
   const d = z.object({ categoryId: z.string(), value: z.string().trim().min(1, "Enter a value") }).parse(req.body);
+  // Education and Profession are closed lists owned by the code (lib/education.ts, lib/profession.ts). The forms do not read
+  // values added here, and the server re-syncs these two categories to the code list every time it starts, so a value added
+  // here would be deleted again. Refuse it with a clear reason instead of pretending it worked.
+  const cat = await prisma.tagCategory.findUnique({ where: { id: d.categoryId }, select: { name: true } });
+  if (cat && ["Education", "Profession"].includes(cat.name)) {
+    throw new HttpError(422, `${cat.name} is a fixed list in the system. New values are added by the developer, not here.`);
+  }
   res.status(201).json(await prisma.tagValue.upsert({ where: { categoryId_value: d }, create: d, update: {} }));
 }));
-adminRouter.delete("/tags/values/:id", wrap(async (req, res) => { await prisma.tagValue.delete({ where: { id: pid(req.params.id) } }); res.json({ ok: true }); }));
+adminRouter.delete("/tags/values/:id", wrap(async (req, res) => {
+  const v = await prisma.tagValue.findUnique({ where: { id: pid(req.params.id) }, select: { category: { select: { name: true } } } });
+  if (v && ["Education", "Profession"].includes(v.category.name)) throw new HttpError(422, `${v.category.name} is a fixed list in the system and cannot be edited here.`);
+  await prisma.tagValue.delete({ where: { id: pid(req.params.id) } });
+  res.json({ ok: true });
+}));
 
 adminRouter.put("/members/:id/tags", wrap(async (req, res) => {
   const { tagIds } = z.object({ tagIds: z.array(z.string()) }).parse(req.body);
@@ -1052,13 +1133,19 @@ adminRouter.post("/mutual/share-contact", wrap(async (req, res) => {
     await save();
   }
   const first = (n: string) => n.split(" ")[0];
+  // A bride always sees the other side's details; a groom only with a running package. Only those who can see them are told so.
+  const [paidA, paidB] = await Promise.all([canSeeContact(ma.id), canSeeContact(mb.id)]);
+  const note = (to: typeof ma, other: typeof ma, paid: boolean) => paid
+    ? { title: "Contact details shared", body: `Sathsangath has approved sharing contact details with ${first(other.fullName)} (${other.profileCode}). Open their profile to see them.`, push: `You can now see ${first(other.fullName)}'s contact details.` }
+    : { title: "Contact sharing approved", body: `Sathsangath approved sharing with ${other.profileCode}. Contact details are available with a paid membership. Ask our team about upgrading.`, push: "Contact details are available with a paid membership." };
+  const forA = note(ma, mb, paidA), forB = note(mb, ma, paidB);
   await prisma.notification.createMany({ data: [
-    { audience: "MEMBER", memberId: ma.id, type: "CONTACT_SHARED", title: "Contact details shared", body: `Sathsangath has approved sharing contact details with ${first(mb.fullName)} (${mb.profileCode}). Open their profile to see them.`, data: JSON.stringify({ memberId: mb.id }) },
-    { audience: "MEMBER", memberId: mb.id, type: "CONTACT_SHARED", title: "Contact details shared", body: `Sathsangath has approved sharing contact details with ${first(ma.fullName)} (${ma.profileCode}). Open their profile to see them.`, data: JSON.stringify({ memberId: ma.id }) },
+    { audience: "MEMBER", memberId: ma.id, type: "CONTACT_SHARED", title: forA.title, body: forA.body, data: JSON.stringify({ memberId: mb.id }) },
+    { audience: "MEMBER", memberId: mb.id, type: "CONTACT_SHARED", title: forB.title, body: forB.body, data: JSON.stringify({ memberId: ma.id }) },
   ] });
   await Promise.all([
-    sendPush(ma.fcmToken, "Contact details shared", `You can now see ${first(mb.fullName)}'s contact details.`, { type: "CONTACT_SHARED", memberId: mb.id }),
-    sendPush(mb.fcmToken, "Contact details shared", `You can now see ${first(ma.fullName)}'s contact details.`, { type: "CONTACT_SHARED", memberId: ma.id }),
+    sendPush(ma.fcmToken, forA.title, forA.push, { type: "CONTACT_SHARED", memberId: mb.id }),
+    sendPush(mb.fcmToken, forB.title, forB.push, { type: "CONTACT_SHARED", memberId: ma.id }),
   ]);
   await audit(adminId(req), "APPROVE_CONTACT_SHARE", "Member", a, { with: b });
   res.json({ ok: true });

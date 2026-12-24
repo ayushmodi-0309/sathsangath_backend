@@ -39,3 +39,27 @@ export async function ensureContactShareTable() {
   await prisma.$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "ContactShare_memberAId_memberBId_key" ON "ContactShare"("memberAId", "memberBId")`);
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "ContactShare_memberBId_idx" ON "ContactShare"("memberBId")`);
 }
+
+/**
+ * Whether this member has a paid membership running today. Contact details are shown only to a paid member:
+ * when two members liked each other and our team approved the pair, the one with a package sees the other's
+ * mobile number and email, and a free member does not (they are offered an upgrade instead).
+ */
+export async function hasActivePlan(memberId: string) {
+  const now = new Date();
+  const n = await prisma.membershipPlan.count({ where: { memberId, startDate: { lte: now }, OR: [{ endDate: null }, { endDate: { gte: now } }] } });
+  return n > 0;
+}
+
+/**
+ * Who sees the other side's name, mobile number and email once our team has approved a pair:
+ *   - a bride (female member) always does, whether she is on the free plan or a paid one;
+ *   - a groom (male member) only does while he has a paid package running. A free groom sees nothing and is
+ *     offered an upgrade instead.
+ */
+export async function canSeeContact(memberId: string) {
+  const m = await prisma.member.findUnique({ where: { id: memberId }, select: { gender: true } });
+  if (!m) return false;
+  if (m.gender === "FEMALE") return true;
+  return hasActivePlan(memberId);
+}
