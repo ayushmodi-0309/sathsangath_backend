@@ -4,8 +4,6 @@
 --
 --   cd sathsangath_backend && set -a && . ./.env && set +a
 --   psql "$DIRECT_URL" -f prisma/sql/add-refresh-token.sql
---
--- NOT YET APPLIED.
 
 BEGIN;
 
