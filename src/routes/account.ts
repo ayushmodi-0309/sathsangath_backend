@@ -3,6 +3,7 @@ import { rateLimit } from "express-rate-limit";
 import { prisma } from "../lib/db";
 import { HttpError, wrap } from "../lib/http";
 import { requireAccount, signToken } from "../lib/auth";
+import { issueRefreshToken, revokeRefreshTokens } from "../lib/refresh";
 import { includeTags } from "../lib/matching";
 import { toSelf } from "../lib/serializers";
 import { z } from "zod";
@@ -132,5 +133,9 @@ accountRouter.post("/biodata", limiter, upload.fields([{ name: "photo", maxCount
   let m;
   try { m = await createSubmission(input, "WEB", { photoUrls, biodataFileUrl, idProofUrl }, account.id, undefined, { requireDistrict: sentDistrict(req) }); }
   catch (e) { await Promise.all([...photoUrls.map((u) => removeObject(u)), removeObject(biodataFileUrl), removeObject(idProofUrl)]); throw e; }
-  res.status(201).json({ ok: true, reference: m.profileCode, token: signToken({ kind: "member", id: m.id }) });
+  // The account's refresh tokens would now yield a member token anyway; replace them with a member one.
+  await revokeRefreshTokens("account", account.id);
+  const platform = req.get("x-app-platform");
+  const refreshToken = platform === "ios" || platform === "android" ? await issueRefreshToken("member", m.id, platform) : undefined;
+  res.status(201).json({ ok: true, reference: m.profileCode, token: signToken({ kind: "member", id: m.id }), ...(refreshToken ? { refreshToken } : {}) });
 }));

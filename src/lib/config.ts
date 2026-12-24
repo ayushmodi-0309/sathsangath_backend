@@ -3,6 +3,8 @@ export const config = {
   port: Number(process.env.PORT ?? 4000),
   jwtSecret: process.env.JWT_SECRET ?? "dev-secret",
   jwtExpires: process.env.JWT_EXPIRES_IN ?? "7d",
+  /** How long an app session lasts without being opened. Each refresh slides it forward. */
+  refreshDays: Number(process.env.REFRESH_TOKEN_DAYS ?? 90),
   // Always allow the deployed website; CORS_ORIGINS adds more (local dev, custom domains, previews).
   corsOrigins: ["https://sathsangath-frontend.vercel.app", "https://www.sathsangath.in", ...(process.env.CORS_ORIGINS ?? "").split(",")]
     .map((s) => s.trim().replace(/\/+$/, ""))
