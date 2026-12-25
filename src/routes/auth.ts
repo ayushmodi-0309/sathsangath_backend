@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, Request } from "express";
 import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
@@ -13,9 +13,20 @@ import { includeTags } from "../lib/matching";
 import { verifyFirebaseIdToken } from "../lib/firebase";
 import { sendPasswordReset } from "../lib/notify";
 import { config } from "../lib/config";
+import { issueRefreshToken, consumeRefreshToken, revokeRefreshToken, revokeRefreshTokens, purgeRefreshTokens } from "../lib/refresh";
 
 export const authRouter = Router();
 const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false, skipSuccessfulRequests: true, message: { error: "Too many login attempts. Please try again in 15 minutes." } });
+
+/** Only the mobile app asks for (and can keep) a refresh token; the website sends no X-App-Platform. */
+const appPlatform = (req: Request) => {
+  const p = req.get("x-app-platform");
+  return p === "ios" || p === "android" ? p : undefined;
+};
+const sessionFor = async (req: Request, kind: "member" | "account", id: string) => {
+  const platform = appPlatform(req);
+  return { token: signToken({ kind, id }), ...(platform ? { refreshToken: await issueRefreshToken(kind, id, platform) } : {}) };
+};
 
 /** A member names themselves by Member ID, mobile number or email - the same three ways everywhere. */
 const whereByUsername = (username: string) =>
@@ -49,7 +60,7 @@ authRouter.post("/login", loginLimiter, wrap(async (req, res) => {
   // for an introduction - are gated server-side by requireApproved, not by the login.
   await prisma.member.update({ where: { id: m.id }, data: { lastLoginAt: new Date() } });
   await activity({ type: "MEMBER", memberId: m.id, name: memberLabel(m) }, "LOGIN", "Member", m.id);
-  res.json({ token: signToken({ kind: "member", id: m.id }), member: await toSelf(m) });
+  res.json({ ...(await sessionFor(req, "member", m.id)), member: await toSelf(m) });
 }));
 
 // Firebase sign-in (email+password or Google). The browser/app signs in with Firebase and sends the ID token here.
@@ -74,12 +85,12 @@ const firebaseLogin = wrap(async (req, res) => {
     if (matches.length > 1) throw new HttpError(409, "This email is linked to more than one profile. Please log in with your Member ID, or contact Sathsangath.");
     if (matches.length === 1) m = await prisma.member.update({ where: { id: matches[0].id }, data: { accountId: account.id }, include: includeTags });
   }
-  if (!m) return res.json({ token: signToken({ kind: "account", id: account.id }), member: null });
+  if (!m) return res.json({ ...(await sessionFor(req, "account", account.id)), member: null });
   if (m.status === "SUSPENDED") throw new HttpError(403, "Your account is suspended. Please contact Sathsangath.");
   if (m.status === "REJECTED") throw new HttpError(403, "Your bio data could not be taken forward. Please contact Sathsangath.");
   await prisma.member.update({ where: { id: m.id }, data: { lastLoginAt: new Date() } });
   await activity({ type: "MEMBER", memberId: m.id, name: memberLabel(m) }, "LOGIN", "Member", m.id);
-  res.json({ token: signToken({ kind: "member", id: m.id }), member: await toSelf(m) });
+  res.json({ ...(await sessionFor(req, "member", m.id)), member: await toSelf(m) });
 });
 authRouter.post("/firebase", loginLimiter, firebaseLogin);
 authRouter.post("/google", loginLimiter, firebaseLogin); // older clients
@@ -96,6 +107,7 @@ authRouter.post("/change-password", requireMember, wrap(async (req, res) => {
     if (currentPassword === newPassword) throw new HttpError(422, "Choose a different password from the current one.");
   }
   await prisma.member.update({ where: { id: m.id }, data: { passwordHash: await bcrypt.hash(newPassword, 11), mustChangePassword: false } });
+  await revokeRefreshTokens("member", m.id); // other devices must sign in again with the new password
   await activity({ type: "MEMBER", memberId: m.id, name: memberLabel(m) }, m.passwordHash ? "CHANGED_PASSWORD" : "CREATED_PASSWORD", "Member", m.id);
   res.json({ ok: true });
 }));
@@ -147,7 +159,39 @@ authRouter.post("/reset-password", useLimiter, wrap(async (req, res) => {
   if (!m || claim.pw !== resetFingerprint(m.passwordHash)) throw new HttpError(410, EXPIRED);
   if (m.status === "SUSPENDED" || m.status === "REJECTED") throw new HttpError(403, "Please contact Sathsangath about your account.");
   await prisma.member.update({ where: { id: m.id }, data: { passwordHash: await bcrypt.hash(newPassword, 11), mustChangePassword: false } });
+  await revokeRefreshTokens("member", m.id);
   await activity({ type: "MEMBER", memberId: m.id, name: memberLabel(m) }, "RESET_PASSWORD", "Member", m.id);
+  res.json({ ok: true });
+}));
+
+// Trades a refresh token for a new access token and a new refresh token (rotation). Re-checks the
+// account the same way login does, so a suspended member cannot keep a session alive.
+const refreshLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 60, standardHeaders: true, legacyHeaders: false, message: { error: "Too many attempts. Please try again later." } });
+authRouter.post("/refresh", refreshLimiter, wrap(async (req, res) => {
+  const { refreshToken } = z.object({ refreshToken: z.string().min(20) }).parse(req.body);
+  const row = await consumeRefreshToken(refreshToken);
+  const expired = new HttpError(401, "Your session has expired. Please log in again.");
+  if (!row) throw expired;
+  void purgeRefreshTokens().catch(() => {});
+  const platform = appPlatform(req) ?? "ios";
+  if (row.kind === "member") {
+    const m = await prisma.member.findUnique({ where: { id: row.subjectId }, select: { id: true, status: true } });
+    if (!m || m.status === "SUSPENDED" || m.status === "REJECTED") throw expired;
+    return res.json({ kind: "member", token: signToken({ kind: "member", id: m.id }), refreshToken: await issueRefreshToken("member", m.id, platform) });
+  }
+  const account = await prisma.account.findUnique({ where: { id: row.subjectId }, include: { member: { select: { id: true, status: true } } } });
+  if (!account) throw expired;
+  // An account that has since submitted its bio data is a member now and gets a member token.
+  if (account.member) {
+    if (account.member.status === "SUSPENDED" || account.member.status === "REJECTED") throw expired;
+    return res.json({ kind: "member", token: signToken({ kind: "member", id: account.member.id }), refreshToken: await issueRefreshToken("member", account.member.id, platform) });
+  }
+  res.json({ kind: "account", token: signToken({ kind: "account", id: account.id }), refreshToken: await issueRefreshToken("account", account.id, platform) });
+}));
+
+authRouter.post("/logout", wrap(async (req, res) => {
+  const t = typeof req.body?.refreshToken === "string" ? req.body.refreshToken : "";
+  if (t) await revokeRefreshToken(t);
   res.json({ ok: true });
 }));
 

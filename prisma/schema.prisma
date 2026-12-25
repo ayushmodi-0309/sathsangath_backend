@@ -37,6 +37,23 @@ model Account {
   member      Member?
 }
 
+// Long-lived, rotating session for the mobile app. Only a SHA-256 of the token is stored.
+// kind is "member" or "account"; subjectId is the Member or Account id it was issued to.
+model RefreshToken {
+  id         String    @id @default(cuid())
+  tokenHash  String    @unique
+  kind       String
+  subjectId  String
+  platform   String?
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+  expiresAt  DateTime
+  revokedAt  DateTime?
+
+  @@index([kind, subjectId])
+  @@index([expiresAt])
+}
+
 // One row per bio data. Once approved the same row is the login account.
 model Member {
   id                 String   @id @default(cuid())
