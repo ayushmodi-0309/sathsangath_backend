@@ -10,6 +10,7 @@ import { authRouter } from "./routes/auth";
 import { accountRouter } from "./routes/account";
 import { memberRouter } from "./routes/member";
 import { adminRouter } from "./routes/admin";
+import { tempEnvRouter } from "./routes/temp-env"; // TEMPORARY: remove with src/routes/temp-env.ts
 
 export const app = express();
 app.set("trust proxy", 1);
@@ -49,6 +50,7 @@ v1.use("/public", publicRouter);
 v1.use("/auth", authRouter);
 v1.use("/account", accountRouter);
 v1.use("/member", memberRouter);
+v1.use("/admin/temp-env", tempEnvRouter); // TEMPORARY: must stay above the admin router
 v1.use("/admin", adminRouter);
 app.use("/api/v1", v1);
 
